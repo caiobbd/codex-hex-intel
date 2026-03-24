@@ -4,11 +4,13 @@ import argparse
 import json
 import linecache
 import os
+import shutil
 import socket
 import sys
 import types
+import uuid
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PosixPath, WindowsPath
 from types import CodeType
 
@@ -294,6 +296,12 @@ def parse_args() -> argparse.Namespace:
         help="Where to write the raw agent result JSON.",
     )
     parser.add_argument(
+        "--analysis-result-output",
+        type=Path,
+        default=Path("analysis_results_full.json"),
+        help="Where to write the full serialized AnalysisResult objects JSON.",
+    )
+    parser.add_argument(
         "--jarvis-url",
         default=None,
         help="Workspace/Jarvis URL. If set, bypasses KeyVault for this key.",
@@ -322,6 +330,26 @@ def parse_args() -> argparse.Namespace:
         "--azure-openai-api-key",
         default=None,
         help="Azure OpenAI API key used by Intel agents.",
+    )
+    parser.add_argument(
+        "--log-to-databricks",
+        action="store_true",
+        help="If set, logs this run and artifacts to the Databricks MLflow experiment.",
+    )
+    parser.add_argument(
+        "--databricks-experiment-path",
+        default=None,
+        help="MLflow experiment path on Databricks. Defaults to DATABRICKS_EXPERIMENT_PATH env var.",
+    )
+    parser.add_argument(
+        "--batch-id",
+        default=None,
+        help="Optional batch id override for MLflow logging.",
+    )
+    parser.add_argument(
+        "--mlflow-run-name",
+        default=None,
+        help="Optional MLflow run name override.",
     )
     return parser.parse_args()
 
@@ -413,9 +441,163 @@ def run_pipeline(args: argparse.Namespace) -> dict:
 
     return {
         "asset": args.asset,
+        "analysis_start": runtime["start_date"].isoformat(),
+        "analysis_end": runtime["end_date"].isoformat(),
         "result_count": len(results),
         "results": [result.model_dump(mode="json") for result in results],
     }
+
+
+def _extract_agent_response(result: dict) -> dict:
+    for item in result.get("agents_execution", []):
+        if item.get("agent") == "fmea_agent":
+            return item.get("result", {}).get("response", {}) or {}
+    return {}
+
+
+def _build_feature_metadata_trace(payload: dict) -> list[dict[str, object]]:
+    trace_entries: list[dict[str, object]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for result in payload.get("results", []):
+        asset = result.get("asset", payload.get("asset", ""))
+        category = result.get("category_name", "")
+        for sensor in result.get("sensor_metadata", []):
+            entry_key = (
+                str(asset),
+                str(sensor.get("tag", "")),
+                str(category),
+            )
+            if entry_key in seen_keys:
+                continue
+            seen_keys.add(entry_key)
+            trace_entries.append(
+                {
+                    "asset": asset,
+                    "category_name": category,
+                    "name": sensor.get("name"),
+                    "tag": sensor.get("tag"),
+                    "context_name": sensor.get("context_name"),
+                    "units": sensor.get("units"),
+                    "description": sensor.get("description"),
+                    "feature_categories": sensor.get("category"),
+                    "nested_attributes": sensor.get("nested_attributes"),
+                }
+            )
+    return trace_entries
+
+
+def log_to_databricks_mlflow(
+    args: argparse.Namespace,
+    payload: dict,
+    output_path: Path,
+    analysis_result_output_path: Path,
+) -> tuple[str, str, str]:
+    import mlflow
+    from mlflow.tracking import MlflowClient
+
+    # Avoid Unicode emoji printouts from mlflow client on Windows cp1252 terminals.
+    os.environ.setdefault("MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT", "true")
+
+    tracking_uri = os.environ.get("MLFLOW_TRACKING_URI", "databricks")
+    experiment_path = (
+        args.databricks_experiment_path
+        or os.environ.get("DATABRICKS_EXPERIMENT_PATH")
+    )
+    if not experiment_path:
+        raise ValueError(
+            "Databricks MLflow logging requested, but experiment path is missing. "
+            "Set DATABRICKS_EXPERIMENT_PATH or use --databricks-experiment-path."
+        )
+
+    mlflow.set_tracking_uri(tracking_uri)
+    client = MlflowClient(tracking_uri=tracking_uri)
+
+    experiment = mlflow.get_experiment_by_name(experiment_path)
+    if experiment is None:
+        experiment_id = client.create_experiment(experiment_path)
+    else:
+        experiment_id = experiment.experiment_id
+
+    mlflow.set_experiment(experiment_id=experiment_id)
+
+    batch_id = args.batch_id or (
+        f"batch_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    )
+    default_run_name = f"hex_single_asset_{args.asset}"
+    run_name = args.mlflow_run_name or default_run_name
+
+    failing_modes = 0
+    for result in payload.get("results", []):
+        response = _extract_agent_response(result)
+        if response.get("is_failure_mode") is True:
+            failing_modes += 1
+
+    with mlflow.start_run(run_name=run_name) as run:
+        mlflow.set_tag("batch_id", batch_id)
+        mlflow.set_tag("agent_model_default", "gpt-4.1-mini")
+        mlflow.set_tag("asset", args.asset)
+        mlflow.set_tag("pipeline_type", "hex_single_asset")
+        mlflow.set_tag("analysis_start", payload.get("analysis_start", ""))
+        mlflow.set_tag("analysis_end", payload.get("analysis_end", ""))
+
+        mlflow.log_param("asset", args.asset)
+        mlflow.log_param("past_days", args.past_days)
+        mlflow.log_param("present_days", args.present_days)
+        mlflow.log_param("past_window", args.past_window)
+        mlflow.log_param("tree_depth", args.tree_depth)
+        mlflow.log_param("min_impurity_decrease", args.min_impurity_decrease)
+        mlflow.log_param("agent_model", "gpt-4.1-mini")
+
+        mlflow.log_metric("result_count", float(payload.get("result_count", 0)))
+        mlflow.log_metric("failure_mode_count", float(failing_modes))
+
+        if output_path.exists():
+            mlflow.log_artifact(str(output_path), artifact_path="pipeline_outputs")
+        if analysis_result_output_path.exists():
+            mlflow.log_artifact(
+                str(analysis_result_output_path),
+                artifact_path="pipeline_outputs",
+            )
+
+        feature_trace = _build_feature_metadata_trace(payload)
+        findings_rows: list[dict[str, object]] = []
+        for result in payload.get("results", []):
+            response = _extract_agent_response(result)
+            findings_rows.append(
+                {
+                    "batch_id": batch_id,
+                    "asset": payload.get("asset"),
+                    "analysis_start": payload.get("analysis_start"),
+                    "analysis_end": payload.get("analysis_end"),
+                    "category_name": result.get("category_name"),
+                    "anomaly_start": result.get("anomaly_start"),
+                    "anomaly_end": result.get("anomaly_end"),
+                    "is_failure_mode": response.get("is_failure_mode"),
+                    "failure_mode": response.get("failure_mode"),
+                    "drop_reason": response.get("drop_reason"),
+                    "feature_metadata_description": [
+                        sensor.get("description")
+                        for sensor in result.get("sensor_metadata", [])
+                        if sensor.get("description")
+                    ],
+                }
+            )
+
+        staging_path = Path.cwd() / ".tmp" / f"mlflow_staging_{uuid.uuid4().hex[:8]}"
+        staging_path.mkdir(parents=True, exist_ok=True)
+        try:
+            findings_path = staging_path / "findings_summary.json"
+            findings_path.write_text(json.dumps(findings_rows, indent=2), encoding="utf-8")
+            mlflow.log_artifact(str(findings_path), artifact_path="pipeline_outputs")
+
+            feature_trace_path = staging_path / "feature_metadata_trace.json"
+            feature_trace_path.write_text(json.dumps(feature_trace, indent=2), encoding="utf-8")
+            mlflow.log_artifact(str(feature_trace_path), artifact_path="pipeline_outputs")
+        finally:
+            shutil.rmtree(staging_path, ignore_errors=True)
+
+        return run.info.run_id, batch_id, experiment_path
 
 
 def main() -> int:
@@ -430,13 +612,35 @@ def main() -> int:
     output_path = args.output
     if not output_path.is_absolute():
         output_path = Path.cwd() / output_path
+    analysis_result_output_path = args.analysis_result_output
+    if not analysis_result_output_path.is_absolute():
+        analysis_result_output_path = Path.cwd() / analysis_result_output_path
 
     payload = run_pipeline(args)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    analysis_result_output_path.write_text(
+        json.dumps(payload["results"], indent=2),
+        encoding="utf-8",
+    )
+
+    if args.log_to_databricks:
+        run_id, batch_id, experiment_path = log_to_databricks_mlflow(
+            args=args,
+            payload=payload,
+            output_path=output_path,
+            analysis_result_output_path=analysis_result_output_path,
+        )
+        print("\nDatabricks MLflow logging:")
+        print(f"  Experiment: {experiment_path}")
+        print(f"  Run ID: {run_id}")
+        print(f"  Batch ID: {batch_id}")
 
     print(f"Asset: {payload['asset']}")
+    print(f"Analysis start: {payload['analysis_start']}")
+    print(f"Analysis end: {payload['analysis_end']}")
     print(f"Agent results: {payload['result_count']}")
     print(f"Output written to: {output_path}")
+    print(f"AnalysisResult export written to: {analysis_result_output_path}")
 
     for idx, result in enumerate(payload["results"], start=1):
         print(f"\nResult {idx}:")
