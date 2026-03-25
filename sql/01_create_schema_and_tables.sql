@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   useful STRING,
   correct_failure_mode STRING,
   actionable STRING,
+  correctly_dropped STRING,
   review_notes STRING,
   suggested_fix_type ARRAY<STRING>,
   reviewer STRING,

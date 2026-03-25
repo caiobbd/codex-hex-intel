@@ -1,0 +1,6 @@
+# Frozen asset list for daily batch runs.
+# Keep one asset per line.
+# Replace this starter list with the full 64 production assets.
+
+MV27-HBG-1130C (CRUDE HEATER)
+

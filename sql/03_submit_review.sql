@@ -1,7 +1,7 @@
 -- Save in Databricks SQL as a parameterized query.
 -- Expected parameters:
 -- :finding_id, :batch_id, :useful, :correct_failure_mode,
--- :actionable, :review_notes, :suggested_fix_type, :reviewer
+-- :actionable, :correctly_dropped, :review_notes, :suggested_fix_type, :reviewer
 
 USE hex_intel;
 
@@ -14,6 +14,7 @@ USING (
     :useful AS useful,
     :correct_failure_mode AS correct_failure_mode,
     :actionable AS actionable,
+    :correctly_dropped AS correctly_dropped,
     :review_notes AS review_notes,
     array(:suggested_fix_type) AS suggested_fix_type,
     :reviewer AS reviewer,
@@ -26,6 +27,7 @@ WHEN MATCHED THEN UPDATE SET
   t.useful = s.useful,
   t.correct_failure_mode = s.correct_failure_mode,
   t.actionable = s.actionable,
+  t.correctly_dropped = s.correctly_dropped,
   t.review_notes = s.review_notes,
   t.suggested_fix_type = s.suggested_fix_type,
   t.reviewer = s.reviewer,
@@ -37,6 +39,7 @@ WHEN NOT MATCHED THEN INSERT (
   useful,
   correct_failure_mode,
   actionable,
+  correctly_dropped,
   review_notes,
   suggested_fix_type,
   reviewer,
@@ -48,6 +51,7 @@ WHEN NOT MATCHED THEN INSERT (
   s.useful,
   s.correct_failure_mode,
   s.actionable,
+  s.correctly_dropped,
   s.review_notes,
   s.suggested_fix_type,
   s.reviewer,

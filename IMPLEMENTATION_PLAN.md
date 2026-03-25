@@ -1,85 +1,63 @@
-# HEX Intel - Implementation Plan
+# HEX Intel - 1-Day Build Plan
 
-## Project constraints (fixed)
+## Goal
 
-- Keep anomaly stage on the current baseline decision tree logic and parameters.
-- Default agent model stays `gpt-4.1-mini` (cost control).
-- Prioritize correctness and review quality for ~60 assets before optimization work.
-- Human-in-the-loop review is required before accepting tuning changes.
+Deliver a usable and maintainable pipeline in one day, prioritizing:
 
-## Current status
+- functionality
+- ease of use
+- no monolith entrypoint
 
-### Completed
+## Scope for 1 day
 
-- Single-asset pipeline execution works end-to-end locally.
-- Databricks MLflow logging from local runner is implemented and validated.
-- Delta schema and core tables are set (`hex_intel.runs`, `hex_intel.findings`, `hex_intel.reviews`, `hex_intel.tuning_cycles`, `hex_intel.sync_log`).
-- Review views and dashboard flow are defined and validated.
-- Manual review upsert query is defined and documented.
-- Sync notebook is in Databricks:
-  `/Workspace/Users/caio.borgescontractor@modec.com/1. Projects/Intel/codex-sql-experiments/hex_mlflow_to_delta_sync`
+1. Split runner into modules (`hex_pipeline/`) and keep one simple launcher script.
+2. Keep existing single-asset behavior intact.
+3. Add practical batch mode from frozen assets file (`--assets-file`) and asset-date dictionary (`--assets-json`).
+4. Persist dtree + agent graph + prompt metadata in payload and MLflow artifacts.
+5. Automate MLflow->SQL sync via Databricks Job trigger.
+6. Make notebook review flow work both locally and in Databricks, including per-asset `display_alarm_details(result)` loop and simplified review upsert helpers.
 
-### In progress
+## What is now implemented
 
-- Stabilize and operationalize MLflow -> Delta sync as permanent job.
+1. Modular architecture:
+   - `hex_pipeline/arguments.py`
+   - `hex_pipeline/runtime.py`
+   - `hex_pipeline/pipeline.py`
+   - `hex_pipeline/tracking.py`
+   - `hex_pipeline/app.py`
+   - launcher: `run_single_hex_pipeline.py`
+2. Batch execution:
+   - `--assets-file`
+   - `--assets-json` (`{asset: end_date}`)
+   - `--continue-on-error`
+   - `--batch-summary-output`
+   - outputs under `.tmp/batch_outputs/<batch_id>/`
+3. Traceability metadata:
+   - anomaly config (dtree and time window)
+   - agent graph info (graph name, model, agent version)
+   - prompt info (source/version/hash)
+4. Default frozen list path added:
+   - `config/assets/spc_hex_assets_64.txt`
+5. Auto sync trigger:
+   - `--trigger-sync-job`
+   - `--sync-job-id`
+   - `--wait-for-sync`
+6. Notebook and review helpers:
+   - `hex_pipeline/databricks_sql.py`
+   - `hex_pipeline/analysis_results.py`
+   - updated notebook templates under `notebooks/`
+7. Drop-quality review metric:
+   - `correctly_dropped` added to SQL schema/query helpers
+   - migration script `sql/06_migrate_correctly_dropped.sql`
+   - one-shot backfill script `scripts/backfill_correctly_dropped.py`
+   - dashboard-safe field `is_failure_mode_text` in review views
 
-### Not started
+## Non-goals for today
 
-- Full 60-asset baseline run cycle with review KPI tracking.
-- Agent-focused tuning cycles based on reviewed data.
+- Full direct-to-Delta writer replacement.
+- New review UI product.
+- Large schema migrations.
 
-## Target architecture
+## Next practical step after this day
 
-1. Pipeline run (local/script) logs to MLflow.
-2. Sync job reads MLflow runs and upserts Delta tables.
-3. Dashboard reads Delta tables for review.
-4. Reviewer labels usefulness/correctness/actionability.
-5. KPI comparison decides if agent/filter/prompt changes are accepted.
-
-## Phase plan
-
-## Phase 1 - Baseline execution for 60 assets
-
-- Run baseline pipeline with fixed anomaly parameters for all target assets.
-- Capture `batch_id`, `run_id`, and artifacts for each execution.
-- Ensure each run has `analysis_start`, `analysis_end`, and feature trace metadata.
-
-## Phase 2 - Review operations
-
-- Keep dashboard as primary review surface.
-- Review fields:
-  - `useful`
-  - `correct_failure_mode`
-  - `actionable`
-  - `review_notes`
-  - `suggested_fix_type`
-- Keep status flow:
-  - `running`
-  - `ready_for_review`
-  - `reviewed`
-
-## Phase 3 - Quality evaluation
-
-- Track per-batch KPIs:
-  - findings total
-  - useful yes count/rate
-  - correct yes count/rate
-  - actionable yes count/rate
-- Compare against previous baseline/tuning batches before promoting changes.
-
-## Phase 4 - Agent pipeline improvements (after enough reviewed data)
-
-- Tune only agent-side logic first:
-  - pre-agent filtering rules
-  - prompt updates
-  - context packaging
-  - routing/triage behavior
-- Do not change anomaly baseline until agent-side quality is stable.
-
-## Immediate next steps
-
-1. Finalize sync notebook idempotency and failure logging to `hex_intel.sync_log`.
-2. Create scheduled Databricks Workflow job for sync notebook.
-3. Execute first controlled multi-asset baseline batch.
-4. Start review cycle and collect first KPI baseline.
-5. Define first tuning candidate only from reviewed evidence.
+Implement direct Delta write for `AnalysisResult` rows and findings so MLflow sync is optional instead of required.
